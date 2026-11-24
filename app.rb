@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
 require 'dotenv/load'
+require 'active_support/core_ext/hash/except'
 require 'active_support/core_ext/hash/indifferent_access'
+require 'active_support/core_ext/object/blank'
 require 'active_support/core_ext/object/to_query'
 require 'base64'
 require 'erubi'
@@ -26,6 +28,8 @@ require_relative './attempts_configuration'
 require_relative './third_party_login'
 require_relative './lib/dpop'
 require_relative './document_test_session'
+require_relative './lib/america_gov/conversation_store'
+require_relative './lib/america_gov/server_sealer'
 
 module LoginGov::OidcSinatra
   JWT_CLIENT_ASSERTION_TYPE = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
@@ -129,6 +133,7 @@ module LoginGov::OidcSinatra
           x509_issuer
           x509_subject
           x509_presented
+          site_key
         ]
       end
 
@@ -139,11 +144,13 @@ module LoginGov::OidcSinatra
           'facial-match-required',
           'enhanced-ipp-required',
         ]
+        ial1_defaults = %w[openid email x509]
+        ial1_defaults << 'site_key' if use_pkce?
 
         default_scopes_by_ial = {
-          nil => %w[openid email x509],
+          nil => ial1_defaults,
           '0' => %w[openid email social_security_number x509],
-          '1' => %w[openid email x509],
+          '1' => ial1_defaults,
         }
 
         ial2_options.each do |ial2_option|
@@ -320,29 +327,8 @@ module LoginGov::OidcSinatra
     end
 
     get '/' do
-      login_msg = session.delete(:login_msg)
-      logout_msg = session.delete(:logout_msg)
-      user_email = session[:email]
-      userinfo = session.delete(:userinfo)
-      document_images = take_document_images
-      error = session.delete(:error)
-      error_type = session.delete(:error_type)
-
       ial = prepare_step_up_flow(session:)
-
-      erb :index, locals: {
-        ial: ial,
-        aal: params[:aal],
-        login_msg: login_msg,
-        logout_msg: logout_msg,
-        user_email: user_email,
-        logout_uri: error.present? ? nil : logout_uri,
-        userinfo: userinfo,
-        document_images: document_images,
-        error:,
-        error_type:,
-        third_party_initiated_from: user_email ? session[:third_party_initiated_from] : nil,
-      }
+      erb :index, locals: home_locals(ial: ial, aal: params[:aal])
     rescue AppError => e
       render_error('Application', e)
     rescue Errno::ECONNREFUSED, Faraday::ConnectionFailed => e
@@ -357,9 +343,21 @@ module LoginGov::OidcSinatra
       simulate_csp_issue_if_selected(session: session, simulate_csp: params[:simulate_csp])
       prompt = params[:initiate_registration] ? 'create' : 'select_account'
 
+      if params[:dpop_jkt].present?
+        session[:dpop_bound] = true
+        session[:dpop_jkt] = params[:dpop_jkt]
+      else
+        session.delete(:dpop_bound)
+        session.delete(:dpop_jkt)
+      end
+
       ial = prepare_step_up_flow(session:)
       auth_url = begin_login_gov_sign_in(
-        ial:, aal: params[:aal], scopes: params[:requested_scopes] || [], prompt:,
+        ial:,
+        aal: params[:aal],
+        scopes: params[:requested_scopes] || [],
+        prompt:,
+        dpop_jkt: params[:dpop_jkt].presence,
       )
 
       settings.logger.info("Redirecting to #{auth_url}")
@@ -416,6 +414,12 @@ module LoginGov::OidcSinatra
       return sign_in_failed('Authentication', 'missing callback param: code') if code.nil?
 
       return sign_in_failed('Authentication', 'invalid state') if session[:state] != params[:state]
+
+      if session[:dpop_bound]
+        session[:pending_oidc_code] = code
+        session.delete(:state)
+        return redirect to('/')
+      end
 
       token_response = token(code)
       access_token = token_response[:access_token]
@@ -511,6 +515,128 @@ module LoginGov::OidcSinatra
       redirect to(actor_third_party_return_path(handoff))
     end
 
+    post '/auth/dpop_token' do
+      content_type :json
+      payload = request_payload
+      code = session.delete(:pending_oidc_code)
+      dpop_proof = payload[:dpop_proof].to_s
+      if code.blank?
+        halt 400, { error: 'missing pending authorization code' }.to_json
+      end
+      halt 400, { error: 'missing DPoP proof' }.to_json if dpop_proof.blank?
+
+      token_response = token(code, dpop_proof: dpop_proof)
+      jwt = JWT.decode(
+        token_response[:id_token],
+        idp_public_key,
+        true,
+        algorithm: 'RS256',
+        leeway: 10,
+      ).first
+      halt 401, { error: 'invalid nonce' }.to_json if jwt['nonce'] != session.delete(:nonce)
+
+      session[:user_sub] = jwt['sub']
+      session[:dpop_access_token] = token_response[:access_token]
+
+      {
+        access_token: token_response[:access_token],
+        token_type: token_response[:token_type],
+      }.to_json
+    rescue AppError => e
+      halt 502, { error: e.message }.to_json
+    rescue StandardError => e
+      settings.logger.error("DPoP token error: #{e.class}: #{e.message}")
+      halt 500, { error: "#{e.class}: #{e.message}" }.to_json
+    end
+
+    post '/auth/dpop_userinfo' do
+      content_type :json
+      payload = request_payload
+      access_token = session[:dpop_access_token]
+      dpop_proof = payload[:dpop_proof].to_s
+      halt 401, { error: 'missing access token' }.to_json if access_token.blank?
+      halt 400, { error: 'missing DPoP proof' }.to_json if dpop_proof.blank?
+
+      userinfo_response = userinfo(access_token, dpop_proof: dpop_proof)
+      session[:login_msg] = 'ok'
+      session[:email] = userinfo_response[:email]
+      session[:user_sub] = userinfo_response[:sub]
+      session[:site_key_public] = userinfo_response[:site_key_public]
+      session[:userinfo] = userinfo_response.except(:site_key)
+
+      userinfo_response.to_json
+    rescue AppError => e
+      halt 502, { error: e.message }.to_json
+    rescue StandardError => e
+      settings.logger.error("DPoP userinfo error: #{e.class}: #{e.message}")
+      halt 500, { error: "#{e.class}: #{e.message}" }.to_json
+    end
+
+    get '/api/conversations' do
+      require_authenticated_user!
+      content_type :json
+      user_sub = session[:user_sub]
+      {
+        user_sub: user_sub,
+        items: conversation_store.list(user_sub),
+        raw_store_json: conversation_store.raw_json_for(user_sub),
+      }.to_json
+    end
+
+    post '/api/conversations' do
+      require_authenticated_user!
+      content_type :json
+      payload = request_payload
+      raw_record = (payload[:conversation] || {}).to_h
+      epk = raw_record['epk'].is_a?(Hash) ? raw_record['epk'].slice('kty', 'crv', 'x', 'y') : nil
+      record = raw_record.slice('kind', 'source', 'iv', 'aad', 'ciphertext').merge('epk' => epk)
+
+      saved = conversation_store.append(user_sub: session[:user_sub], record: record)
+      status 201
+      {
+        item: saved,
+        raw_store_json: conversation_store.raw_json_for(session[:user_sub]),
+      }.to_json
+    end
+
+    post '/api/conversations/server_sealed' do
+      require_authenticated_user!
+      content_type :json
+      public_jwk = session[:site_key_public]
+      if public_jwk.blank?
+        halt 422, { error: 'No site_key_public in session yet' }.to_json
+      end
+
+      ticket = {
+        kind: 'offline_case_summary',
+        sender: 'America.gov Async Benefits Processor (Server-Sealed)',
+        title: "Case Summary Ticket ##{rand(10_000..99_999)}",
+        body: "Automated SSA eligibility & fraud-prevention summary sealed at " \
+              "#{Time.now.utc.strftime('%H:%M:%S UTC')}. Encrypted using your public site key; " \
+              "the server discarded the ephemeral key immediately.",
+        timestamp: Time.now.utc.iso8601,
+      }
+
+      sealed = AmericaGov::ServerSealer.seal(
+        ticket,
+        public_jwk: public_jwk,
+        user_sub: session[:user_sub],
+      )
+      saved = conversation_store.append(user_sub: session[:user_sub], record: sealed)
+
+      status 201
+      {
+        item: saved,
+        raw_store_json: conversation_store.raw_json_for(session[:user_sub]),
+      }.to_json
+    end
+
+    delete '/api/conversations' do
+      require_authenticated_user!
+      content_type :json
+      conversation_store.clear(session[:user_sub])
+      { items: [], raw_store_json: '[]' }.to_json
+    end
 
     get '/failure_to_proof' do
       render_error('Proofing', 'We were unable to verify your identity')
@@ -518,12 +644,20 @@ module LoginGov::OidcSinatra
 
     post '/handle-logout' do
       DocumentTestSession.delete(session.delete(:document_test_id))
-      session.delete(:userinfo)
-      session.delete(:email)
-      session.delete(:third_party_initiated_from)
-      session.delete(:step_up_enabled)
-      session.delete(:step_up_aal)
-      session.delete(:irs)
+      %i[
+        userinfo
+        email
+        user_sub
+        site_key_public
+        dpop_bound
+        dpop_jkt
+        dpop_access_token
+        pending_oidc_code
+        third_party_initiated_from
+        step_up_enabled
+        step_up_aal
+        irs
+      ].each { |key| session.delete(key) }
 
       redirect to(logout_uri)
     end
@@ -654,7 +788,7 @@ module LoginGov::OidcSinatra
       return render_error(error_type, error) if handoff.nil?
     end
 
-    def begin_login_gov_sign_in(ial:, aal:, scopes:, prompt:, resource: nil)
+    def begin_login_gov_sign_in(ial:, aal:, scopes:, prompt:, resource: nil, dpop_jkt: nil)
       session[:state] = random_value
       session[:nonce] = random_value
       session[:code_verifier] = random_value if use_pkce?
@@ -667,7 +801,7 @@ module LoginGov::OidcSinatra
         aal:,
         scopes:,
         code_verifier: session[:code_verifier],
-        dpop_jkt: (Dpop.thumbprint(dpop_key) if use_dpop?),
+        dpop_jkt: dpop_jkt || (Dpop.thumbprint(dpop_key) if use_dpop?),
         prompt:,
         resource:,
       )
@@ -759,6 +893,7 @@ module LoginGov::OidcSinatra
         attempts_api_session_id: SecureRandom.uuid,
         prompt:,
         resource:,
+        dpop_jkt: dpop_jkt,
       }
 
       if code_verifier
@@ -836,7 +971,7 @@ module LoginGov::OidcSinatra
     end
 
     def use_pkce?
-      ENV['PKCE'] == 'true' || session[:use_dpop] == true
+      ENV.fetch('PKCE', 'true') == 'true' || session[:use_dpop] == true
     end
 
     def use_dpop?
@@ -910,7 +1045,7 @@ module LoginGov::OidcSinatra
       AttemptsConfiguration.cached_attempts_public_key(attempts_config)
     end
 
-    def token(code)
+    def token(code, dpop_proof: nil)
       token_params = {
         grant_type: 'authorization_code',
         code: code,
@@ -923,10 +1058,11 @@ module LoginGov::OidcSinatra
         token_params[:client_assertion] = client_assertion_jwt
       end
 
+      request_headers = dpop_proof.present? ? { 'DPoP' => dpop_proof } : dpop_headers
       response = Faraday.post(
         openid_configuration[:token_endpoint],
         token_params,
-        dpop_headers,
+        request_headers,
       )
       if response.status != 200 && ENV['ENABLE_LOGGING'] == 'true'
         # rubocop:disable Layout/LineLength
@@ -950,11 +1086,16 @@ module LoginGov::OidcSinatra
       JWT.encode(jwt_payload, config.sp_private_key, 'RS256')
     end
 
-    def userinfo(access_token, token_type: 'Bearer')
+    def userinfo(access_token, token_type: 'Bearer', dpop_proof: nil)
       url = openid_configuration[:userinfo_endpoint]
 
-      headers = userinfo_auth_headers(access_token:, token_type:, url:)
+      headers = if dpop_proof.present?
+                  { 'Authorization' => "DPoP #{access_token}", 'DPoP' => dpop_proof }
+                else
+                  userinfo_auth_headers(access_token:, token_type:, url:)
+                end
       response = Faraday.new(url:, headers:).get('')
+      raise AppError.new(response.body) if response.status != 200
 
       JSON.parse(userinfo_claims_json(response)).with_indifferent_access
     end
@@ -1058,6 +1199,70 @@ module LoginGov::OidcSinatra
       session[:broker_request] == 'true'
     end
 
+    def request_payload
+      return @request_payload if defined?(@request_payload)
+
+      body = request.body.read.to_s
+      request.body.rewind if request.body.respond_to?(:rewind)
+      parsed = body.empty? ? {} : JSON.parse(body)
+      @request_payload = params.merge(parsed).with_indifferent_access
+    rescue JSON::ParserError
+      @request_payload = params.with_indifferent_access
+    end
+
+    def require_authenticated_user!
+      return if session[:user_sub].present?
+
+      content_type :json
+      halt 401, { error: 'Unauthorized' }.to_json
+    end
+
+    def conversation_store
+      @conversation_store ||= AmericaGov::ConversationStore.new
+    end
+
+    def home_locals(ial:, aal:)
+      user_email = session[:email]
+      user_sub = session[:user_sub]
+      pending_dpop_code = session[:pending_oidc_code].present?
+      error = session.delete(:error)
+      {
+        ial: ial,
+        aal: aal,
+        login_msg: session.delete(:login_msg),
+        logout_msg: session.delete(:logout_msg),
+        user_email: user_email,
+        user_sub: user_sub,
+        logout_uri: error.present? ? nil : logout_uri,
+        userinfo: session.delete(:userinfo),
+        document_images: take_document_images,
+        error: error,
+        error_type: session.delete(:error_type),
+        third_party_initiated_from: user_email ? session[:third_party_initiated_from] : nil,
+        pending_dpop_code: pending_dpop_code,
+        america_gov_config: america_gov_config_for(
+          pending_dpop_code: pending_dpop_code,
+          user_sub: user_sub,
+          user_email: user_email,
+          error_present: error.present?,
+        ),
+      }
+    end
+
+    def america_gov_config_for(pending_dpop_code:, user_sub:, user_email:, error_present: false)
+      oidc_config = error_present ? {} : openid_configuration
+      {
+        pendingDpop: pending_dpop_code,
+        clientId: client_id,
+        userSub: user_sub,
+        userEmail: user_email,
+        dpopJkt: session[:dpop_jkt],
+        siteKeyPublic: session[:site_key_public],
+        tokenEndpoint: oidc_config[:token_endpoint],
+        userinfoEndpoint: oidc_config[:userinfo_endpoint],
+      }
+    end
+
     def client_id
       use_pkce? ? config.client_id_pkce : config.client_id
     end
@@ -1082,7 +1287,7 @@ module LoginGov::OidcSinatra
     end
 
     def url_safe_code_challenge(code_verifier)
-      Base64.urlsafe_encode64(Digest::SHA256.digest(code_verifier))
+      Base64.urlsafe_encode64(Digest::SHA256.digest(code_verifier), padding: false)
     end
 
     def maybe_redact_ssn(ssn)

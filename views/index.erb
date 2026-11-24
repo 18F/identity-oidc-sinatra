@@ -8,6 +8,9 @@
 </div>
 <div class="usa-overlay"></div>
 <%== erb :header, locals: { user_email: } %>
+<script type="application/json" id="america-gov-config">
+  <%== (defined?(america_gov_config) && america_gov_config ? america_gov_config : {}).to_json %>
+</script>
 <main id="main-content">
   <div class="grid-container">
     <div class="grid-row grid-gap">
@@ -32,6 +35,136 @@
     <% end %>
     </div>
   </div>
+  <% if (defined?(pending_dpop_code) && pending_dpop_code) || (defined?(user_sub) && user_sub) %>
+    <section class="usa-section agov-portal">
+      <div class="grid-container">
+        <div class="margin-bottom-3">
+          <span class="usa-tag bg-primary-dark">America.gov Mock Portal</span>
+          <h1 class="font-heading-xl margin-top-1 margin-bottom-1">
+            Encrypted Benefits &amp; Fraud Support Workspace
+          </h1>
+          <p class="usa-intro margin-top-0 margin-bottom-2">
+            Messages, client-side widgets, and case tickets below are encrypted and decrypted exclusively in your browser using your Login.gov Site Key.
+          </p>
+        </div>
+
+        <div id="agov-status-banner" class="usa-alert usa-alert--info margin-bottom-2">
+          <div class="usa-alert__body">
+            <p id="agov-status-text" class="usa-alert__text">Initializing WebCrypto workspace...</p>
+          </div>
+        </div>
+
+        <% if defined?(user_sub) && user_sub %>
+          <div class="grid-row grid-gap">
+            <div class="tablet:grid-col-7">
+              <div class="usa-card margin-bottom-3">
+                <div class="usa-card__container">
+                  <div class="usa-card__header">
+                    <h2 class="usa-card__heading">Encrypted Chat History (Decrypted Locally)</h2>
+                  </div>
+                  <div class="usa-card__body">
+                    <div id="agov-chat-log" class="agov-chat-log margin-bottom-2">
+                      Loading encrypted conversations...
+                    </div>
+
+                    <form id="agov-chat-form" class="usa-form maxw-none">
+                      <label class="usa-label margin-top-0" for="agov-chat-input">
+                        Send a message (encrypted in browser before POST)
+                      </label>
+                      <div class="display-flex flex-align-end grid-gap-1">
+                        <input id="agov-chat-input" type="text" class="usa-input flex-1 margin-top-0"
+                               placeholder="Ask about SSA benefits or report suspicious activity..." required>
+                        <button type="submit" class="usa-button margin-top-0">Encrypt &amp; Send</button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              </div>
+
+              <div class="usa-card">
+                <div class="usa-card__container">
+                  <div class="usa-card__header">
+                    <h2 class="usa-card__heading">Client-Side Only Interaction Widget</h2>
+                  </div>
+                  <div class="usa-card__body">
+                    <p class="font-sans-xs text-base margin-top-0">
+                      Simulates browser-only UI widgets or 3rd-party API responses that never pass through America.gov’s server in plaintext.
+                    </p>
+                    <form id="agov-widget-form" class="usa-form maxw-none">
+                      <div class="grid-row grid-gap">
+                        <div class="tablet:grid-col-7">
+                          <label class="usa-label margin-top-0" for="agov-widget-category">Interaction Type</label>
+                          <select id="agov-widget-category" class="usa-select">
+                            <option value="Fraud Report Intake">Fraud Report Intake</option>
+                            <option value="SSA Benefit Estimate">SSA Benefit Estimate</option>
+                            <option value="3rd-Party API Summary">3rd-Party API Case Summary</option>
+                          </select>
+                        </div>
+                        <div class="tablet:grid-col-5">
+                          <label class="usa-label margin-top-0" for="agov-widget-amount">Est. Amount ($)</label>
+                          <input id="agov-widget-amount" type="number" class="usa-input" value="1850">
+                        </div>
+                      </div>
+                      <label class="usa-label" for="agov-widget-details">Sensitive Details (Browser-Only)</label>
+                      <textarea id="agov-widget-details" class="usa-textarea" rows="2"
+                                placeholder="e.g., Claim #4821 — unauthorized deposit inquiry..." required></textarea>
+                      <div class="margin-top-2 display-flex flex-wrap grid-gap-1">
+                        <button type="submit" class="usa-button">Save Encrypted Widget Ticket</button>
+                        <button type="button" id="agov-server-seal-btn" class="usa-button usa-button--outline">
+                          Simulate Offline Server-Sealed Ticket
+                        </button>
+                        <button type="button" id="agov-clear-btn" class="usa-button usa-button--secondary">
+                          Clear Stored History
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="tablet:grid-col-5">
+              <div class="usa-card margin-bottom-3">
+                <div class="usa-card__container">
+                  <div class="usa-card__header">
+                    <h2 class="usa-card__heading">Key Custody Telemetry</h2>
+                  </div>
+                  <div class="usa-card__body font-sans-xs">
+                    <div class="margin-bottom-105">
+                      <strong>Browser State:</strong>
+                      <div id="agov-key-state" class="text-green text-bold">—</div>
+                    </div>
+                    <div class="margin-bottom-105">
+                      <strong>DPoP Key Thumbprint (<code>dpop_jkt</code>):</strong>
+                      <div id="agov-dpop-jkt" class="agov-mono">—</div>
+                    </div>
+                    <div>
+                      <strong>Site Key Public JWK (<code>site_key_public</code>):</strong>
+                      <div id="agov-site-key-pub" class="agov-mono">—</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="usa-card">
+                <div class="usa-card__container">
+                  <div class="usa-card__header">
+                    <h2 class="usa-card__heading">What America.gov’s Server Sees (JSON Store)</h2>
+                  </div>
+                  <div class="usa-card__body">
+                    <p class="font-sans-xs text-base margin-top-0">
+                      Live contents of <code>tmp/america_gov_conversations.json</code> for your <code>sub</code>. Zero plaintext exists on disk.
+                    </p>
+                    <pre id="agov-raw-json" class="agov-cipher-pre">[]</pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        <% end %>
+      </div>
+    </section>
+  <% end %>
   <section aria-label="User info" class="grid-container">
     <div class="grid-row grid-gap">
       <div class="tablet:grid-col-4"></div>
