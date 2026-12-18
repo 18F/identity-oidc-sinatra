@@ -6,6 +6,7 @@ source 'https://rubygems.org'
 
 ruby "~> #{File.read(File.join(__dir__, '.ruby-version')).strip}"
 
+gem 'addressable', '>= 2.10.0'
 gem 'aws-sdk-secretsmanager', '~> 1.21'
 gem 'dotenv'
 gem 'erubi', '~> 1.8'
@@ -14,7 +15,9 @@ gem 'json-jwt', '~> 1.16.6'
 gem 'jwe'
 gem 'jwt', '~> 2.1'
 gem 'nokogiri', '>= 1.11.0'
-gem 'puma'
+gem 'puma', '~> 7.2.3'
+gem 'rack', '>= 3.2.9'
+gem 'rack-protection', '>= 4.2.2'
 gem 'rake'
 gem 'rackup'
 gem 'sinatra', '~> 4.0'
